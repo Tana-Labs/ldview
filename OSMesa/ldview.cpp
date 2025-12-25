@@ -26,6 +26,12 @@
 #include <TRE/TREMainModel.h>
 #include "StudLogo.h"
 #include "LDViewMessages.h"
+#include <fstream>
+#include <iostream>
+#include <vector>
+#include <nlohmann/json.hpp>
+
+using json = nlohmann::json;
 
 typedef std::map<std::string, std::string> StringMap;
 
@@ -261,6 +267,105 @@ bool fileCaseCallback(char *filename)
 	return false;
 }
 
+// ============= BATCH MODE IMPLEMENTATION =============
+
+bool doBatchMode(const std::string &batchFilePath, const std::string &outputDir)
+{
+	// Load batch JSON file
+	std::ifstream batchFile(batchFilePath);
+	if (!batchFile.is_open())
+	{
+		fprintf(stderr, "Error: Cannot open batch file: %s\n", batchFilePath.c_str());
+		return false;
+	}
+
+	json batchData;
+	try
+	{
+		batchFile >> batchData;
+	}
+	catch (const std::exception &e)
+	{
+		fprintf(stderr, "Error parsing batch JSON: %s\n", e.what());
+		return false;
+	}
+	batchFile.close();
+
+	// Get global settings
+	json globalSettings = batchData.value("global", json::object());
+	int width = globalSettings.value("width", 336);
+	int height = globalSettings.value("height", 336);
+	bool saveAlpha = globalSettings.value("save_alpha", true);
+	int lighting = globalSettings.value("lighting", 1);
+	std::string ldrawDir = globalSettings.value("ldraw_dir", "/usr/share/ldraw/ldraw");
+
+	// Set LDraw directory
+	TCUserDefaults::setStringForKey(ldrawDir.c_str(), "LDrawDir", false);
+
+	// Process each render request
+	json renders = batchData.value("renders", json::array());
+	int totalRenders = renders.size();
+	int completedRenders = 0;
+
+	fprintf(stdout, "{\"status\": \"started\", \"total\": %d}\n", totalRenders);
+	fflush(stdout);
+
+	LDSnapshotTaker *taker = new LDSnapshotTaker(width, height);
+
+	for (const auto &render : renders)
+	{
+		std::string id = render.value("id", "unknown");
+		std::string modelFile = render.value("model_file", "");
+		std::string outputFile = render.value("output_file", "");
+
+		json camera = render.value("camera", json::object());
+		float latitude = camera.value("latitude", 30.0f);
+		float longitude = camera.value("longitude", 45.0f);
+		float distance = camera.value("distance", 0.1f);
+
+		if (modelFile.empty() || outputFile.empty())
+		{
+			fprintf(stderr, "Warning: Skipping render %s (missing model_file or output_file)\n", id.c_str());
+			continue;
+		}
+
+		// Build full output path
+		std::string fullOutputPath = outputDir + "/" + outputFile;
+
+		// Set camera parameters
+		TCUserDefaults::setLongForKey((long)latitude, "CameraLatitude", false);
+		TCUserDefaults::setLongForKey((long)longitude, "CameraLongitude", false);
+
+		try
+		{
+			// Load and render model
+			taker->loadModel(modelFile.c_str());
+			taker->saveSnapshot(fullOutputPath.c_str(), false, false);
+			completedRenders++;
+		}
+		catch (const std::exception &e)
+		{
+			fprintf(stderr, "Error rendering %s: %s\n", id.c_str(), e.what());
+		}
+
+		// Report progress
+		fprintf(stdout, "{\"status\": \"progress\", \"completed\": %d, \"current_id\": \"%s\"}\n",
+			completedRenders, id.c_str());
+		fflush(stdout);
+	}
+
+	LDSnapshotTaker::release(taker);
+
+	// Report completion
+	fprintf(stdout, "{\"status\": \"complete\", \"total\": %d, \"completed\": %d}\n",
+		totalRenders, completedRenders);
+	fflush(stdout);
+
+	return true;
+}
+
+// ============= END BATCH MODE =============
+
 #ifdef EGL
 void assertEGLError(const std::string& msg) {
 	EGLint error = eglGetError();
@@ -377,6 +482,29 @@ int main(int argc, char *argv[])
 	{
 	}
 #endif
+	// Check for batch mode
+	bool isBatchMode = false;
+	std::string batchFilePath;
+	std::string outputDir = ".";
+
+	// Parse command line for batch mode flags
+	for (int i = 1; i < argc; ++i)
+	{
+		std::string arg = argv[i];
+		if (arg == "--batch-mode")
+		{
+			isBatchMode = true;
+		}
+		else if (arg == "--batch-file" && i + 1 < argc)
+		{
+			batchFilePath = argv[++i];
+		}
+		else if (arg == "--output-dir" && i + 1 < argc)
+		{
+			outputDir = argv[++i];
+		}
+	}
+
 	if (useEGL
 #ifdef OSMESA
 		|| (buffer = setupContext(ctx)) != NULL
@@ -388,7 +516,17 @@ int main(int argc, char *argv[])
 		TREMainModel::setStudTextureData(StudLogo_bytes,
 			sizeof(StudLogo_bytes));
 		LDLModel::setFileCaseCallback(fileCaseCallback);
-		LDSnapshotTaker::doCommandLine();
+
+		// Route to batch mode or normal mode
+		if (isBatchMode && !batchFilePath.empty())
+		{
+			doBatchMode(batchFilePath, outputDir);
+		}
+		else
+		{
+			LDSnapshotTaker::doCommandLine();
+		}
+
 #ifdef EGL
 		if (display != NULL)
 		{
