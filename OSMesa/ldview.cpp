@@ -14,6 +14,7 @@
 #include <TCFoundation/TCUserDefaults.h>
 #include <TCFoundation/mystring.h>
 #include <LDLib/LDSnapshotTaker.h>
+#include <LDLib/LDrawModelViewer.h>
 #include <LDLib/LDUserDefaultsKeys.h>
 #include <LDLoader/LDLModel.h>
 #include <TCFoundation/TCAutoreleasePool.h>
@@ -29,7 +30,7 @@
 #include <fstream>
 #include <iostream>
 #include <vector>
-#include <nlohmann/json.hpp>
+#include <json/json.hpp>
 
 using json = nlohmann::json;
 
@@ -117,19 +118,21 @@ void *setupContext(OSMesaContext &ctx)
 	ctx = OSMesaCreateContextExt(OSMESA_RGBA, DEPTH_BPP, 8, 0, NULL);
 	if (!ctx)
 	{
-		printf("Error creating OSMesa context.\n");
+		fprintf(stderr, "Error creating OSMesa context.\n");
 		return NULL;
 	}
 	buffer = malloc(width * height * BYTES_PER_PIXEL * sizeof(GLubyte));
 	if (OSMesaMakeCurrent(ctx, buffer, GL_UNSIGNED_BYTE, width, height))
 	{
+		// Explicitly set viewport - required for OSMesa to work correctly
+		glViewport(0, 0, width, height);
+
 		GLint viewport[4] = {0};
 		glGetIntegerv(GL_VIEWPORT, viewport);
 		if (viewport[2] != width || viewport[3] != height)
 		{
-			printf("OSMesa not working!\n");
-			printf("viewport: %d, %d, %d, %d\n", (int)viewport[0],
-				(int)viewport[1], (int)viewport[2], (int)viewport[3]);
+			fprintf(stderr, "OSMesa initialization failed: viewport %d,%d,%d,%d\n",
+				(int)viewport[0], (int)viewport[1], (int)viewport[2], (int)viewport[3]);
 			free(buffer);
 			buffer = NULL;
 		}
@@ -269,6 +272,8 @@ bool fileCaseCallback(char *filename)
 
 // ============= BATCH MODE IMPLEMENTATION =============
 
+// ============= BATCH MODE IMPLEMENTATION =============
+
 bool doBatchMode(const std::string &batchFilePath, const std::string &outputDir)
 {
 	// Load batch JSON file
@@ -296,7 +301,6 @@ bool doBatchMode(const std::string &batchFilePath, const std::string &outputDir)
 	int width = globalSettings.value("width", 336);
 	int height = globalSettings.value("height", 336);
 	bool saveAlpha = globalSettings.value("save_alpha", true);
-	int lighting = globalSettings.value("lighting", 1);
 	std::string ldrawDir = globalSettings.value("ldraw_dir", "/usr/share/ldraw/ldraw");
 
 	// Set LDraw directory
@@ -310,7 +314,18 @@ bool doBatchMode(const std::string &batchFilePath, const std::string &outputDir)
 	fprintf(stdout, "{\"status\": \"started\", \"total\": %d}\n", totalRenders);
 	fflush(stdout);
 
-	LDSnapshotTaker *taker = new LDSnapshotTaker(width, height);
+	// Create shared model viewer and snapshot taker for GL context reuse
+	// This is the KEY for batch optimization - one GL context for all renders
+	LDrawModelViewer *viewer = new LDrawModelViewer(width, height);
+	viewer->setNoUI(true);
+	viewer->setViewMode(LDrawModelViewer::VMExamine);
+
+	LDSnapshotTaker *taker = new LDSnapshotTaker(viewer);
+	taker->setRenderSize(width, height);
+	taker->setTrySaveAlpha(saveAlpha);
+
+	// Track current loaded model for caching
+	std::string currentModelFile = "";
 
 	for (const auto &render : renders)
 	{
@@ -321,7 +336,6 @@ bool doBatchMode(const std::string &batchFilePath, const std::string &outputDir)
 		json camera = render.value("camera", json::object());
 		float latitude = camera.value("latitude", 30.0f);
 		float longitude = camera.value("longitude", 45.0f);
-		float distance = camera.value("distance", 0.1f);
 
 		if (modelFile.empty() || outputFile.empty())
 		{
@@ -332,39 +346,71 @@ bool doBatchMode(const std::string &batchFilePath, const std::string &outputDir)
 		// Build full output path
 		std::string fullOutputPath = outputDir + "/" + outputFile;
 
-		// Set camera parameters
-		TCUserDefaults::setLongForKey((long)latitude, "CameraLatitude", false);
-		TCUserDefaults::setLongForKey((long)longitude, "CameraLongitude", false);
-
 		try
 		{
-			// Load and render model
-			taker->loadModel(modelFile.c_str());
-			taker->saveSnapshot(fullOutputPath.c_str(), false, false);
-			completedRenders++;
+			// Set camera parameters
+			TCUserDefaults::setLongForKey((long)latitude, "CameraLatitude", false);
+			TCUserDefaults::setLongForKey((long)longitude, "CameraLongitude", false);
+
+			// Only reload model if it's different from the current one
+			// This is a HUGE optimization for rendering same part with multiple views
+			if (modelFile != currentModelFile)
+			{
+				viewer->setFilename(modelFile.c_str());
+				int loadResult = viewer->loadModel();
+
+				if (loadResult < 0)
+				{
+					fprintf(stderr, "Warning: Failed to load model %s for render %s\n",
+						modelFile.c_str(), id.c_str());
+					continue;
+				}
+				currentModelFile = modelFile;
+			}
+
+			// Zoom to fit the model
+			viewer->zoomToFit();
+
+			// Render and save the snapshot
+			// This uses the already-initialized GL context from the shared viewer
+			bool success = taker->saveImage(fullOutputPath.c_str(), width, height, false);
+
+			if (success)
+			{
+				completedRenders++;
+				fprintf(stdout, "{\"status\": \"progress\", \"completed\": %d, \"current_id\": \"%s\", \"success\": true}\n",
+					completedRenders, id.c_str());
+			}
+			else
+			{
+				fprintf(stderr, "Warning: Failed to save image for render %s to %s\n", id.c_str(), fullOutputPath.c_str());
+				fprintf(stdout, "{\"status\": \"progress\", \"completed\": %d, \"current_id\": \"%s\", \"success\": false}\n",
+					completedRenders, id.c_str());
+			}
+			fflush(stdout);
 		}
 		catch (const std::exception &e)
 		{
 			fprintf(stderr, "Error rendering %s: %s\n", id.c_str(), e.what());
+			fprintf(stdout, "{\"status\": \"progress\", \"completed\": %d, \"current_id\": \"%s\", \"success\": false, \"error\": \"%s\"}\n",
+				completedRenders, id.c_str(), e.what());
+			fflush(stdout);
 		}
-
-		// Report progress
-		fprintf(stdout, "{\"status\": \"progress\", \"completed\": %d, \"current_id\": \"%s\"}\n",
-			completedRenders, id.c_str());
-		fflush(stdout);
 	}
 
-	LDSnapshotTaker::release(taker);
+	// Clean up (snapshot taker will handle viewer cleanup)
+	if (taker)
+	{
+		taker->release();
+	}
 
 	// Report completion
-	fprintf(stdout, "{\"status\": \"complete\", \"total\": %d, \"completed\": %d}\n",
-		totalRenders, completedRenders);
+	fprintf(stdout, "{\"status\": \"completed\", \"total_completed\": %d, \"total_requested\": %d}\n",
+		completedRenders, totalRenders);
 	fflush(stdout);
 
-	return true;
+	return completedRenders == totalRenders;
 }
-
-// ============= END BATCH MODE =============
 
 #ifdef EGL
 void assertEGLError(const std::string& msg) {
@@ -488,20 +534,16 @@ int main(int argc, char *argv[])
 	std::string outputDir = ".";
 
 	// Parse command line for batch mode flags
+	// Syntax: ldview --batch <json_file> <output_dir>
 	for (int i = 1; i < argc; ++i)
 	{
 		std::string arg = argv[i];
-		if (arg == "--batch-mode")
+		if (arg == "--batch" && i + 2 < argc)
 		{
 			isBatchMode = true;
-		}
-		else if (arg == "--batch-file" && i + 1 < argc)
-		{
 			batchFilePath = argv[++i];
-		}
-		else if (arg == "--output-dir" && i + 1 < argc)
-		{
 			outputDir = argv[++i];
+			break;
 		}
 	}
 
